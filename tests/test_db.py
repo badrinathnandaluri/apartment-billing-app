@@ -68,7 +68,7 @@ def test_migrates_an_original_v1_database_in_place(engine):
         c.execute(text("INSERT INTO monthly_records (month_year, status, closing_balance) VALUES ('INITIAL','closed', 1234.5)"))
         c.execute(text("INSERT INTO meter_readings (month_year, flat_number, current_reading) VALUES ('INITIAL','101', 987.3)"))
     applied = Ledger(engine).connect_and_migrate()
-    assert applied == [2]
+    assert applied == [2, 3]
     with engine.connect() as c:
         assert c.execute(text("SELECT closing_balance FROM monthly_records")).scalar_one() == Decimal("1234.50")
         assert c.execute(text("SELECT current_reading FROM meter_readings")).scalar_one() == Decimal("987.30")
@@ -104,28 +104,82 @@ def test_resaving_an_open_month_keeps_correct_previous_readings(ledger):
     assert ledger.context("2026-09").saved_readings["101"] == 1012
 
 
-def test_ledger_rules(ledger):
+def test_bills_go_out_every_month_while_expenses_lag(ledger):
+    """The real workflow: slips circulate monthly; expenses are written 2-4 months later."""
     start(ledger)
-    b = bills_for(ledger, "2026-09")
-    ledger.save_bills("2026-09", b)
-    with pytest.raises(LedgerError, match="still open"):
-        ledger.save_bills("2026-10", bills_for(ledger, "2026-10"))
-    close(ledger, "2026-09", b)
-    with pytest.raises(LedgerError, match="closed"):
-        ledger.save_bills("2026-09", b)
+    for m in ("2026-08", "2026-09", "2026-10", "2026-11"):
+        ledger.save_bills(m, bills_for(ledger, m))           # no expenses, nothing closed
+    assert [r["status"] for r in ledger.months()] == ["open"] * 4
+
+    # previous readings still chain month to month
+    assert ledger.context("2026-11").previous["101"] == 1030
+
+    # only the newest month's bills can change; older ones fed the next month's readings
+    assert ledger.context("2026-11").bills_editable
+    assert not ledger.context("2026-09").bills_editable
+    with pytest.raises(LedgerError, match="locked"):
+        ledger.save_bills("2026-09", bills_for(ledger, "2026-09", units=12))
     with pytest.raises(LedgerError, match="in order"):
+        ledger.save_bills("2026-07", bills_for(ledger, "2026-07"))
+
+    # months close oldest first
+    b10 = ledger.report("2026-10").bills
+    with pytest.raises(LedgerError, match="Close 2026-08 first"):
+        close(ledger, "2026-10", b10)
+    c8 = close(ledger, "2026-08", ledger.report("2026-08").bills)
+    ctx9 = ledger.context("2026-09")
+    assert ctx9.earlier_open is None and ctx9.opening_balance == c8.closing_balance
+    c9 = close(ledger, "2026-09", ledger.report("2026-09").bills)
+    assert ledger.context("2026-10").opening_balance == c9.closing_balance
+
+
+def test_provisional_balances_and_expenses_saved_before_closing(ledger):
+    start(ledger)                                             # opening -250
+    for m in ("2026-08", "2026-09"):
+        ledger.save_bills(m, bills_for(ledger, m))
+    # typing expenses for an open month saves them right away (draft autosave)
+    ledger.save_draft("2026-08", {"expenses": [{"id": "a", "name": "Watchman", "amount": 7000},
+                                               {"id": "b", "name": "", "amount": 99}]})
+    assert ledger.context("2026-08").saved_expenses == [{"expense_name": "Watchman", "amount": Decimal("7000.00")}]
+
+    bal = ledger.balances()
+    b = ledger.report("2026-08").bills
+    assert [x.month for x in bal] == ["2026-08", "2026-09"] and all(x.provisional for x in bal)
+    assert bal[0].opening == Decimal("-250")
+    assert bal[0].closing == Decimal("-250") + b.total_collection - b.total_water_bill - 7000
+    assert bal[1].opening == bal[0].closing
+    # September's opening balance shown to the user is the provisional chain value
+    ctx9 = ledger.context("2026-09")
+    assert ctx9.earlier_open == "2026-08" and ctx9.opening_balance == bal[0].closing
+
+
+def test_reopen_only_the_last_closed_month(ledger):
+    start(ledger)
+    for m in ("2026-08", "2026-09", "2026-10"):
+        ledger.save_bills(m, bills_for(ledger, m))
+    close(ledger, "2026-08", ledger.report("2026-08").bills)
+    close(ledger, "2026-09", ledger.report("2026-09").bills)
+    with pytest.raises(LedgerError, match="Only the last closed month"):
+        ledger.reopen_month("2026-08")
+    ledger.reopen_month("2026-09")          # allowed although 2026-10 exists (still open)
+    assert ledger.context("2026-09").status == "open"
+    with pytest.raises(LedgerError, match="closed"):
         ledger.save_bills("2026-08", bills_for(ledger, "2026-08"))
-    ledger.save_bills("2026-10", bills_for(ledger, "2026-10"))
-    close(ledger, "2026-10", bills_for(ledger, "2026-10"))
-    with pytest.raises(LedgerError, match="Only the latest"):
-        ledger.reopen_month("2026-09")
-    ledger.reopen_month("2026-10")
-    assert ledger.context("2026-10").status == "open"
+
+
+def test_recorded_tanker_total_is_kept(ledger):
+    """History is imported as written: Apr 2026 says tankers 10,400 though 19 x 550 = 10,450."""
+    start(ledger)
+    from dataclasses import replace
+    b = bills_for(ledger, "2026-04")
+    b = replace(b, tanker_count=19, tanker_rate=Decimal(550), tanker_amount=Decimal(10400))
+    ledger.save_bills("2026-04", b)
+    assert ledger.report("2026-04").bills.tanker_total == Decimal("10400")
 
 
 def test_drafts_round_trip_and_clear_on_close(ledger):
     start(ledger)
-    ledger.save_draft("2026-09", {"manjeera": "10000", "readings": {"101": "1010"}, "_ui": "x"})
+    ledger.save_draft("2026-09", {"manjeera": "10000", "readings": {"101": "1010"}, "_ui": "x", "expenses": []})
     d = ledger.context("2026-09").draft
     assert d["manjeera"] == "10000" and "_ui" not in d and d["_saved_at"]
     b = bills_for(ledger, "2026-09")

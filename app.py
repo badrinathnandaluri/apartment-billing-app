@@ -18,9 +18,10 @@ from billing.config import BUILDING_NAME  # noqa: E402
 from billing.db.engine import DatabaseUnavailable  # noqa: E402
 from billing.pdf.render import month_label  # noqa: E402
 from billing.services import Ledger  # noqa: E402
-from billing.ui import auth, commit, dashboard, expenses, gate, readings, setup, state, theme  # noqa: E402
+from billing.ui import auth, bills, dashboard, expenses, gate, readings, setup, state, theme  # noqa: E402
 
-TABS = ["Dashboard", "Expenses", "Meter readings", "Review & commit"]
+# In the order the month is worked: readings -> bills & slips go out -> expenses (often months later).
+TABS = ["Dashboard", "Meter readings", "Bills & slips", "Expenses & balance"]
 
 
 class SessionLedger(Ledger):
@@ -53,29 +54,36 @@ class SessionLedger(Ledger):
     def report(self, month):
         return self._memo(f"report:{month}", lambda: super(SessionLedger, self).report(month))
 
+    def balances(self):
+        return self._memo("balances", super().balances)
+
 
 def next_month(ym: str) -> str:
     y, m = map(int, ym.split("-"))
     return f"{y + (m == 12):04d}-{m % 12 + 1:02d}"
 
 
-def working_month(months: list[dict]) -> tuple[str, list[str]]:
-    """The open month if there is one; otherwise a choice of new months (in order)."""
-    open_ = [r["month_year"] for r in months if r["status"] == "open"]
-    if open_:
-        return open_[-1], []
+def month_choices(months: list[dict]) -> tuple[list[str], str, dict[str, str]]:
+    """Months the user can work on, the default one, and each one's status.
+
+    * every month whose bills are out but whose expenses are still pending (oldest first)
+    * the next month to bill; with no history yet, a few months to pick the first one from
+    The default is the next month to bill: getting the slips out on time comes first.
+    """
+    status = {r["month_year"]: r["status"] for r in months}
+    open_ = sorted(m for m, s in status.items() if s == "open")
     if months:
-        start = next_month(months[0]["month_year"])
+        new = [next_month(months[0]["month_year"])]
     else:
         t = date.today()
         start = f"{t.year - (t.month == 1):04d}-{(t.month - 2) % 12 + 1:02d}"   # last month
-    options = [start]
-    for _ in range(5):
-        options.append(next_month(options[-1]))
-    return options[0], options
+        new = [start]
+        for _ in range(3):
+            new.append(next_month(new[-1]))
+    return open_ + new, new[0], status
 
 
-def header(month: str | None, status: str | None, choices: list[str]):
+def header(month: str | None, ctx_status: str | None, choices: list[str], status: dict[str, str] | None = None):
     """Draws the top bar. Returns (chosen month, slot for the draft-sync chip)."""
     sync_slot = None
     c_brand, c_month, c_actions = st.columns([1.3, 2, 0.9], vertical_alignment="center")
@@ -86,14 +94,14 @@ def header(month: str | None, status: str | None, choices: list[str]):
     with c_month:
         if month:
             row = st.container(horizontal=True, vertical_alignment="center", gap="small")
-            if choices:
-                month = row.selectbox("Billing month", choices, format_func=month_label, key="new_month",
-                                      label_visibility="collapsed", width=180,
-                                      help="Months are billed in order; pick the month these readings are for.")
+            # Labels must not depend on status: a label that changes under a selected option goes stale.
+            month = row.selectbox("Month", choices, key="work_month", label_visibility="collapsed", width=190,
+                                  format_func=month_label,
+                                  help="The next month to bill, plus every month still waiting for its expenses.")
+            if ctx_status == "open":
+                badge = theme.pill("Bills out · expenses pending", "warn")
             else:
-                row.markdown(f'<div class="ab-title" style="font-size:1.05rem">{month_label(month)}</div>',
-                             unsafe_allow_html=True)
-            badge = theme.pill("Bills saved · open", "warn") if status == "open" else theme.pill("New month", "info")
+                badge = theme.pill("New month · not billed yet", "info")
             row.markdown(badge, unsafe_allow_html=True)
             sync_slot = row.empty()
 
@@ -117,12 +125,11 @@ def main(notice: gate.RetryNotice) -> None:
         return
 
     months = ledger.months()
-    month, choices = working_month(months)
-    if choices:
-        month = st.session_state.get("new_month", month)
-        if month not in choices:
-            month = choices[0]
-    month, sync_slot = header(month, None if choices else "open", choices)
+    choices, default, status = month_choices(months)
+    if st.session_state.get("work_month") not in choices:
+        st.session_state["work_month"] = default
+    month = st.session_state["work_month"]
+    month, sync_slot = header(month, status.get(month), choices, status)
     ctx = ledger.context(month)
     d = state.draft(ctx)
     notice.clear()
@@ -132,19 +139,19 @@ def main(notice: gate.RetryNotice) -> None:
 
     tabs = st.tabs(TABS, key="nav", on_change="rerun", default=TABS[0] if any(
         r["status"] == "closed" for r in months) else TABS[1])
-    t_dash, t_exp, t_read, t_commit = tabs
+    t_dash, t_read, t_bills, t_exp = tabs
     if t_dash.open:
         with t_dash:
             dashboard.render(ledger, months)
-    if t_exp.open:
-        with t_exp:
-            expenses.render(ctx, d, locked=False)
     if t_read.open:
         with t_read:
-            readings.render(ctx, d, locked=False)
-    if t_commit.open:
-        with t_commit:
-            commit.render(ledger, ctx, d)
+            readings.render(ledger, ctx, d)
+    if t_bills.open:
+        with t_bills:
+            bills.render(ledger, ctx, d)
+    if t_exp.open:
+        with t_exp:
+            expenses.render(ledger, ctx, d)
 
     if auth.using_plain_password():
         st.caption("🔐 Tip: replace `app_password` with `app_password_hash` in your secrets "

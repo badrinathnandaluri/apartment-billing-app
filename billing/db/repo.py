@@ -1,5 +1,12 @@
 """All SQL lives here. Every function takes an open Connection and does one job.
 
+Month lifecycle
+---------------
+(not in DB)  -> bills saved: status 'open' (slips go out; expenses may follow months later)
+'open'       -> 'closed', oldest first, once that month's expenses are in
+Several months can be open at once. Only the newest month's bills can change, because
+the following month's previous readings come from them.
+
 Month keys are 'YYYY-MM' strings plus the special 'INITIAL' row (opening balance and
 starting meter readings). Because 'INITIAL' sorts *after* digits as text, every
 "latest month" query excludes it explicitly and falls back to it.
@@ -39,7 +46,7 @@ def list_months(conn: Connection) -> list[dict]:
     return _rows(conn, """
         SELECT month_year, status, opening_balance, closing_balance, total_water_bill,
                cost_per_unit, total_apartment_units, total_collection, total_expenditure,
-               net_profit_loss, manjeera_bill, tanker_count, tanker_rate, closed_at
+               net_profit_loss, manjeera_bill, tanker_count, tanker_rate, tanker_total, closed_at
         FROM monthly_records WHERE month_year <> :initial
         ORDER BY month_year DESC
     """, initial=INITIAL)
@@ -108,6 +115,28 @@ def latest_expense_names(conn: Connection) -> list[str]:
     return [r["expense_name"] for r in get_expenses(conn, m)]
 
 
+def latest_month(conn: Connection) -> str | None:
+    return conn.execute(text("SELECT MAX(month_year) FROM monthly_records WHERE month_year <> :i"),
+                        {"i": INITIAL}).scalar()
+
+
+def earliest_open_before(conn: Connection, month: str) -> str | None:
+    return conn.execute(text(
+        "SELECT MIN(month_year) FROM monthly_records WHERE status = 'open' AND month_year < :m AND month_year <> :i"
+    ), {"m": month, "i": INITIAL}).scalar()
+
+
+def expense_totals(conn: Connection) -> dict[str, Decimal]:
+    """{month: sum of other expenses entered so far}."""
+    return {r["month_year"]: Decimal(r["total"]) for r in _rows(
+        conn, "SELECT month_year, SUM(amount) AS total FROM expenses GROUP BY month_year")}
+
+
+def initial_balance(conn: Connection) -> Decimal:
+    rec = get_month(conn, INITIAL)
+    return Decimal(rec["closing_balance"]) if rec else Decimal(0)
+
+
 def get_draft(conn: Connection, month: str) -> dict | None:
     r = _row(conn, "SELECT payload, updated_at FROM drafts WHERE month_year = :m", m=month)
     if not r:
@@ -155,16 +184,11 @@ def check_can_bill(conn: Connection, month: str) -> None:
     rec = get_month(conn, month)
     if rec and rec["status"] == "closed":
         raise LedgerError(f"{month} is closed. Reopen it first.")
-    other_open = conn.execute(text(
-        "SELECT month_year FROM monthly_records WHERE status = 'open' AND month_year <> :m AND month_year <> :i"
-    ), {"m": month, "i": INITIAL}).scalar()
-    if other_open:
-        raise LedgerError(f"{other_open} is still open. Close it before starting another month.")
-    later = conn.execute(text(
-        "SELECT MAX(month_year) FROM monthly_records WHERE month_year > :m AND month_year <> :i"
-    ), {"m": month, "i": INITIAL}).scalar()
-    if later:
-        raise LedgerError(f"{later} already exists. Months must be billed in order.")
+    latest = latest_month(conn)
+    if latest and month < latest:
+        if rec:
+            raise LedgerError(f"{month}'s bills are locked: {latest} was billed from its meter readings.")
+        raise LedgerError(f"{latest} already exists. Months must be billed in order.")
 
 
 def save_bills(conn: Connection, month: str, bills: BillResult) -> None:
@@ -173,15 +197,18 @@ def save_bills(conn: Connection, month: str, bills: BillResult) -> None:
     opening = opening_balance_for(conn, month)
     conn.execute(text("""
         INSERT INTO monthly_records (month_year, status, opening_balance, closing_balance, manjeera_bill,
-            tanker_count, tanker_rate, total_water_bill, cost_per_unit, total_apartment_units, total_collection)
-        VALUES (:m, 'open', :ob, :ob, :mb, :tc, :tr, :tw, :cpu, :tu, :col)
+            tanker_count, tanker_rate, tanker_total, total_water_bill, cost_per_unit, total_apartment_units,
+            total_collection)
+        VALUES (:m, 'open', :ob, :ob, :mb, :tc, :tr, :tt, :tw, :cpu, :tu, :col)
         ON CONFLICT (month_year) DO UPDATE SET status = 'open', opening_balance = EXCLUDED.opening_balance,
             manjeera_bill = EXCLUDED.manjeera_bill, tanker_count = EXCLUDED.tanker_count,
-            tanker_rate = EXCLUDED.tanker_rate, total_water_bill = EXCLUDED.total_water_bill,
+            tanker_rate = EXCLUDED.tanker_rate, tanker_total = EXCLUDED.tanker_total,
+            total_water_bill = EXCLUDED.total_water_bill,
             cost_per_unit = EXCLUDED.cost_per_unit, total_apartment_units = EXCLUDED.total_apartment_units,
             total_collection = EXCLUDED.total_collection, updated_at = now()
     """), {
         "m": month, "ob": opening, "mb": bills.manjeera_bill, "tc": bills.tanker_count, "tr": bills.tanker_rate,
+        "tt": bills.tanker_total,
         "tw": bills.total_water_bill, "cpu": int(bills.cost_per_unit), "tu": bills.total_units,
         "col": bills.total_collection,
     })
@@ -197,12 +224,17 @@ def save_bills(conn: Connection, month: str, bills: BillResult) -> None:
     ])
 
 
-def save_expenses(conn: Connection, month: str, close: CloseResult) -> None:
+def save_expenses(conn: Connection, month: str, expenses) -> None:
+    """Replace the month's expense rows (an iterable of ExpenseLine). Closed months are refused."""
+    rec = get_month(conn, month)
+    if rec and rec["status"] == "closed":
+        raise LedgerError(f"{month} is closed. Reopen it to change expenses.")
+    expenses = list(expenses)
     conn.execute(text("DELETE FROM expenses WHERE month_year = :m"), {"m": month})
-    if close.expenses:
+    if expenses:
         conn.execute(text(
             "INSERT INTO expenses (month_year, expense_name, amount, position) VALUES (:m, :n, :a, :p)"
-        ), [{"m": month, "n": e.name, "a": e.amount, "p": i} for i, e in enumerate(close.expenses)])
+        ), [{"m": month, "n": e.name, "a": e.amount, "p": i} for i, e in enumerate(expenses)])
 
 
 def close_month(conn: Connection, month: str, close: CloseResult) -> None:
@@ -212,10 +244,13 @@ def close_month(conn: Connection, month: str, close: CloseResult) -> None:
         raise LedgerError(f"Save the bills for {month} before closing it.")
     if rec["status"] == "closed":
         raise LedgerError(f"{month} is already closed.")
+    earlier = earliest_open_before(conn, month)
+    if earlier:
+        raise LedgerError(f"Close {earlier} first. Balances carry forward one month at a time.")
     if opening_balance_for(conn, month) != close.opening_balance:
         # The opening balance is always the previous month's closing balance.
         raise LedgerError("The previous month's closing balance changed. Refresh and try again.")
-    save_expenses(conn, month, close)
+    save_expenses(conn, month, close.expenses)
     conn.execute(text("""
         UPDATE monthly_records SET status = 'closed', opening_balance = :ob, total_expenditure = :te,
             net_profit_loss = :net, closing_balance = :cb, closed_at = now(), updated_at = now()
@@ -226,12 +261,17 @@ def close_month(conn: Connection, month: str, close: CloseResult) -> None:
 
 
 def reopen_month(conn: Connection, month: str) -> None:
-    """Only the most recent month can be reopened, so later balances never go stale."""
+    """Only the most recently *closed* month can be reopened, so no closed balance goes stale.
+
+    Later months may exist; they are open (awaiting expenses), so their balances are provisional anyway.
+    """
     _lock_ledger(conn)
-    latest = conn.execute(text(
-        "SELECT MAX(month_year) FROM monthly_records WHERE month_year <> :i"), {"i": INITIAL}).scalar()
-    if month != latest:
-        raise LedgerError(f"Only the latest month ({latest}) can be reopened; later months depend on {month}'s closing balance.")
+    latest_closed = conn.execute(text(
+        "SELECT MAX(month_year) FROM monthly_records WHERE status = 'closed' AND month_year <> :i"),
+        {"i": INITIAL}).scalar()
+    if month != latest_closed:
+        raise LedgerError(f"Only the last closed month ({latest_closed}) can be reopened; "
+                          f"later closed months depend on {month}'s closing balance.")
     rec = get_month(conn, month)
     if not rec or rec["status"] != "closed":
         raise LedgerError(f"{month} is not closed.")

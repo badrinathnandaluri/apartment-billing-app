@@ -119,7 +119,18 @@ V2 = [
     ],
 ]
 
-MIGRATIONS: dict[int, list[str]] = {1: V1, 2: V2}
+# Version 3: expenses may be entered months after the bills (several months open at once),
+# and history is imported from the books exactly as written, where the tanker total is not
+# always count x rate. Store the actual tanker amount.
+V3 = [
+    "ALTER TABLE monthly_records ADD COLUMN IF NOT EXISTS tanker_total NUMERIC(12,2)",
+    "UPDATE monthly_records SET tanker_total = ROUND(tanker_count * tanker_rate, 2) WHERE tanker_total IS NULL",
+    "ALTER TABLE monthly_records ALTER COLUMN tanker_total SET DEFAULT 0",
+    "ALTER TABLE monthly_records ALTER COLUMN tanker_total SET NOT NULL",
+    "ALTER TABLE monthly_records ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'app'",
+]
+
+MIGRATIONS: dict[int, list[str]] = {1: V1, 2: V2, 3: V3}
 LATEST = max(MIGRATIONS)
 
 
