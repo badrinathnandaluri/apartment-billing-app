@@ -5,15 +5,31 @@ Streamlit front end, Supabase (Postgres) database, PDF output.
 
 ## What it does each month
 
-1. **Expenses tab:** enter the Manjeera bill, tankers, and the month's expenses.
-2. **Meter readings tab:** type each flat's current reading. Last month's reading is locked
-   beside it, and units, water charge and total bill update as you go.
-3. **Review & commit tab:** save the bills, print the bills sheet or cut-out slips, then
-   close the month. Closing locks it and carries the balance forward.
-4. **Dashboard tab:** last closed month at a glance, trends, and every past month's PDFs.
+The app follows the order the books are worked in. Bills go out on time every month;
+expenses can follow months later.
 
-Everything typed is auto-saved as a draft, so a refresh, a sign-out, or the app going to
-sleep never loses work.
+1. **Meter readings tab:** enter the Manjeera bill and tankers, then each flat's current
+   reading. Last month's reading is locked beside it, and units, water charge and total
+   bill update as you go.
+2. **Bills & slips tab:** save the bills and print the bills sheet or cut-out slips.
+   No expenses needed.
+3. **Expenses & balance tab:** whenever you sit down with the family, pick a month from
+   the month menu at the top and enter its expenses. They save as you type. Then close
+   the month, which fixes its closing balance and carries it to the next month.
+4. **Dashboard tab:** months still waiting for expenses with a provisional balance, the
+   last closed month at a glance, trends, and every past month's PDFs.
+
+Rules that keep the ledger consistent:
+
+* Several months can wait for expenses at once.
+* Months close **oldest first**, since each month's opening balance is the previous
+  month's closing balance.
+* Only the newest month's bills can be changed. Older ones are locked, because the next
+  month's previous readings came from them.
+* The last closed month can be reopened from the Dashboard (password needed).
+
+Everything typed is auto-saved, so a refresh, a sign-out, or the app going to sleep
+never loses work.
 
 ## Billing rules
 
@@ -122,7 +138,7 @@ TEST_DATABASE_URL=postgresql://... pytest tests/test_db.py   # needs a throwaway
 
 ## Ledger safeguards
 
-* Months are billed in order, and only one month can be open at a time.
-* Only the latest month can be reopened (password required), so later balances never go stale.
+* Months are billed in order; several can wait for expenses, and they close oldest first.
+* Only the last closed month can be reopened (password required), so no closed balance goes stale.
 * Every write is a single transaction: a month is saved or closed completely, or not at all.
 * Sign-in locks for 5 minutes after 5 wrong attempts, and sessions sign out after 2 idle hours.

@@ -79,7 +79,7 @@ def _history(ledger: Ledger, months: list[dict]) -> None:
         closed_ = lambda r: r["status"] == "closed"  # noqa: E731
         rows = [{
             "Month": month_label(r["month_year"]),
-            "Status": "✅ Closed" if closed_(r) else "🟡 Open",
+            "Status": "✅ Closed" if closed_(r) else "🟡 Expenses pending",
             "Units": fmt_units(r["total_apartment_units"]),
             "Cost / unit": fmt_money(r["cost_per_unit"]),
             "Water cost": fmt_money(r["total_water_bill"]),
@@ -105,13 +105,44 @@ def _history(ledger: Ledger, months: list[dict]) -> None:
                                     "application/pdf", icon=":material/description:", on_click="ignore")
                 bar.download_button("Slips", slips_pdf(pick, report.bills), f"slips_{pick}.pdf",
                                     "application/pdf", icon=":material/content_cut:", on_click="ignore")
-                latest = months[0]["month_year"]
-                if report.status == "closed" and pick == latest:
+                closed_months = [r["month_year"] for r in months if r["status"] == "closed"]
+                if report.status == "closed" and closed_months and pick == closed_months[0]:
                     if bar.button("Reopen…", icon=":material/lock_open:", type="tertiary"):
                         _reopen(ledger, pick)
 
 
+def _awaiting(ledger: Ledger) -> None:
+    """Months whose bills are out but whose expenses aren't in yet, with the provisional balance."""
+    bal = ledger.balances()
+    waiting = [b for b in bal if b.provisional]
+    if not waiting:
+        return
+    with theme.card("awaiting"):
+        names = ", ".join(month_label(b.month) for b in waiting)
+        theme.section(f"{len(waiting)} month(s) waiting for expenses", "bills already circulated")
+        theme.kpi_row(
+            theme.kpi("Balance today (provisional)", fmt_money(bal[-1].closing),
+                      "counts only the expenses entered so far", hero=True),
+            theme.kpi("Collected in these months", fmt_money(sum((b.collection for b in waiting), D(0))),
+                      names),
+            theme.kpi("Water paid in these months", fmt_money(sum((b.water for b in waiting), D(0))), ""),
+            theme.kpi("Expenses entered so far", fmt_money(sum((b.expenses for b in waiting), D(0))),
+                      "add the rest in Expenses & balance"),
+        )
+        st.markdown("")
+        rows = "".join(
+            theme.kv(month_label(b.month), fmt_money(b.closing),
+                     note=(f"collected {fmt_money(b.collection)} · water {fmt_money(b.water)} · "
+                           f"expenses so far {fmt_money(b.expenses)}"))
+            for b in waiting)
+        theme.md(rows)
+        st.caption(f"Pick a month from the month menu at the top, enter its expenses in **Expenses & balance**, "
+                   f"and close the months oldest first, starting with {month_label(waiting[0].month)}.")
+    st.markdown("")
+
+
 def render(ledger: Ledger, months: list[dict]) -> None:
+    _awaiting(ledger)
     closed = [r for r in months if r["status"] == "closed"]
     if not closed:
         with theme.card("dash_empty"):

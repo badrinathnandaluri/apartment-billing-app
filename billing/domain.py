@@ -71,9 +71,12 @@ class BillResult:
     lines: tuple[FlatLine, ...]
     total_collection: Decimal
     maintenance: Decimal = MAINTENANCE_AMOUNT
+    tanker_amount: Decimal | None = None   # as recorded; history may differ from count x rate
 
     @property
     def tanker_total(self) -> Decimal:
+        if self.tanker_amount is not None:
+            return self.tanker_amount
         return self.tanker_rate * self.tanker_count
 
 
